@@ -25,6 +25,7 @@ import org.apache.avro.generic.GenericDatumWriter;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.nifi.avro.AvroReader;
 import org.apache.nifi.kafka.processors.consumer.ProcessingStrategy;
+import org.apache.nifi.kafka.shared.attribute.KafkaFlowFileAttribute;
 import org.apache.nifi.kafka.service.api.consumer.AutoOffsetReset;
 import org.apache.nifi.reporting.InitializationException;
 import org.apache.nifi.schema.access.SchemaAccessUtils;
@@ -45,7 +46,8 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
 /**
  * RECORD output for a batch that contains a non-null empty value, a null tombstone, and a real Avro value.
- * The tombstone is omitted from success and parse.failure. The empty value is routed to parse.failure.
+ * The tombstone is routed to the tombstone relationship as an empty FlowFile.
+ * The empty value is routed to parse failure.
  * The real value is written to success.
  */
 class ConsumeKafkaRecordTombstoneIT extends AbstractConsumeKafkaIT {
@@ -88,16 +90,29 @@ class ConsumeKafkaRecordTombstoneIT extends AbstractConsumeKafkaIT {
     }
 
     @Test
-    void testTombstoneSkippedAndEmptyValueRoutedToParseFailure() throws ExecutionException, InterruptedException, IOException {
+    void testTombstoneRoutedAndEmptyValueRoutedToParseFailure() throws ExecutionException, InterruptedException, IOException {
         produceAndConsumeAvroRecords();
 
         runner.assertTransferCount(ConsumeKafka.PARSE_FAILURE, 1);
         runner.assertTransferCount(ConsumeKafka.SUCCESS, 1);
+        runner.assertTransferCount(ConsumeKafka.TOMBSTONE, 1);
+
         final MockFlowFile flowFile = runner.getFlowFilesForRelationship(ConsumeKafka.SUCCESS).getFirst();
         final ArrayNode records = assertInstanceOf(ArrayNode.class, objectMapper.readTree(flowFile.getContent()));
         assertEquals(1, records.size());
         final ObjectNode record = assertInstanceOf(ObjectNode.class, records.get(0));
         assertEquals("A", record.get("name").asText());
+
+        final MockFlowFile tombstoneFlowFile = runner.getFlowFilesForRelationship(ConsumeKafka.TOMBSTONE).getFirst();
+        tombstoneFlowFile.assertContentEquals(EMPTY_BYTES);
+        tombstoneFlowFile.assertAttributeEquals(KafkaFlowFileAttribute.KAFKA_TOMBSTONE, Boolean.TRUE.toString());
+        tombstoneFlowFile.assertAttributeEquals(KafkaFlowFileAttribute.KAFKA_KEY, MESSAGE_KEY);
+        tombstoneFlowFile.assertAttributeEquals(KafkaFlowFileAttribute.KAFKA_TOPIC, topic);
+        tombstoneFlowFile.assertAttributeEquals(KafkaFlowFileAttribute.KAFKA_PARTITION, Integer.toString(FIRST_PARTITION));
+
+        final MockFlowFile parseFailureFlowFile = runner.getFlowFilesForRelationship(ConsumeKafka.PARSE_FAILURE).getFirst();
+        parseFailureFlowFile.assertAttributeNotExists(KafkaFlowFileAttribute.KAFKA_TOMBSTONE);
+        flowFile.assertAttributeNotExists(KafkaFlowFileAttribute.KAFKA_TOMBSTONE);
     }
 
     private void produceAndConsumeAvroRecords() throws ExecutionException, InterruptedException, IOException {
@@ -106,7 +121,8 @@ class ConsumeKafkaRecordTombstoneIT extends AbstractConsumeKafkaIT {
         produceBytes(topic, FIRST_PARTITION, MESSAGE_KEY, null);
         produceBytes(topic, FIRST_PARTITION, MESSAGE_KEY, createAvroRecord());
         runUntil(runner, testRunner -> !testRunner.getFlowFilesForRelationship(ConsumeKafka.SUCCESS).isEmpty()
-                && !testRunner.getFlowFilesForRelationship(ConsumeKafka.PARSE_FAILURE).isEmpty(), POLL_TIMEOUT);
+                && !testRunner.getFlowFilesForRelationship(ConsumeKafka.PARSE_FAILURE).isEmpty()
+                && !testRunner.getFlowFilesForRelationship(ConsumeKafka.TOMBSTONE).isEmpty(), POLL_TIMEOUT);
         runner.run(1, true, false);
     }
 

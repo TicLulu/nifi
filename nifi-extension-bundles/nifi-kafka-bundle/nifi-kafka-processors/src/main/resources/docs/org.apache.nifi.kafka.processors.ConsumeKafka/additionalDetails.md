@@ -184,7 +184,10 @@ Handling depends on Processing Strategy:
 
 - FLOW_FILE: The tombstone is represented as a FlowFile with `kafka.tombstone` attribute set to `true`.
 - DEMARCATOR: The tombstone is included in the bundle records as empty byte array.
-- RECORD: The tombstone is skipped for every Output Strategy. The processor increments `Tombstones Skipped for <topic>` counter.
+- RECORD: For every Output Strategy, tombstones are routed to the `tombstone` relationship as empty FlowFiles with the
+  `kafka.tombstone` attribute set to `true`.
+  Kafka metadata, including the Kafka key when configured, is available as FlowFile attributes. The relationship is
+  auto-terminated by default. The processor increments the `Tombstones Routed for <topic>` counter.
 
 ### Memory Usage with Continue with Merged Schema
 

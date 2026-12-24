@@ -351,7 +351,7 @@ public class ConsumeKafka extends AbstractProcessor implements VerifiableProcess
 
     public static final Relationship TOMBSTONE = new Relationship.Builder()
             .name("tombstone")
-            .description("If configured to use a Record Reader, tombstone messages will be routed to this relationship")
+            .description("If configured to use a Record Reader, tombstone messages will be routed to this relationship as empty FlowFiles")
             .autoTerminateDefault(true)
             .build();
 

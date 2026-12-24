@@ -36,6 +36,7 @@ import org.apache.nifi.schema.access.SchemaAccessUtils;
 import org.apache.nifi.schema.inference.SchemaInferenceUtil;
 import org.apache.nifi.serialization.RecordReader;
 import org.apache.nifi.serialization.RecordReaderFactory;
+import org.apache.nifi.util.MockFlowFile;
 import org.apache.nifi.util.TestRunner;
 import org.apache.nifi.util.TestRunners;
 import org.junit.jupiter.api.BeforeEach;
@@ -60,6 +61,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.nifi.kafka.processors.ConsumeKafka.CONNECTION_SERVICE;
@@ -78,6 +80,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+
 
 @ExtendWith(MockitoExtension.class)
 class ConsumeKafkaTest {
@@ -511,6 +514,63 @@ class ConsumeKafkaTest {
 
         runner.setProperty(ConsumeKafka.RECORD_READER, READER_ID);
         runner.setProperty(ConsumeKafka.RECORD_WRITER, WRITER_ID);
+    }
+
+    @ParameterizedTest
+    @EnumSource(ProcessingStrategy.class)
+    public void testRelationships(final ProcessingStrategy processingStrategy) throws InitializationException {
+        runner.setProperty(ConsumeKafka.PROCESSING_STRATEGY, processingStrategy);
+
+        if (processingStrategy == ProcessingStrategy.RECORD) {
+            configureJsonRecordServices();
+            assertEquals(Set.of(ConsumeKafka.SUCCESS, ConsumeKafka.PARSE_FAILURE, ConsumeKafka.TOMBSTONE),
+                    processor.getRelationships());
+        } else {
+            assertEquals(Set.of(ConsumeKafka.SUCCESS), processor.getRelationships());
+        }
+    }
+
+    @Test
+    public void testOnTriggerRoutesTombstoneInRecordMode() throws InitializationException, IOException {
+        setConnectionService();
+        configureProcessor();
+        runner.setProperty(ConsumeKafka.PROCESSING_STRATEGY, ProcessingStrategy.RECORD);
+        configureJsonRecordServices();
+
+        when(kafkaConnectionService.getBrokerUri()).thenReturn(BROKER_URI);
+        when(kafkaConnectionService.getConsumerService(any())).thenReturn(kafkaConsumerService);
+
+        final ByteRecord dataRecord = createJsonRecord(FIRST_PARTITION, 3L);
+
+        final ByteRecord tombstone = new ByteRecord(
+                TEST_TOPIC_NAME, FIRST_PARTITION, 4L, 1000L, List.of(), FIRST_RECORD_KEY, new byte[0], 1L, true);
+
+        when(kafkaConsumerService.poll(any(Duration.class)))
+                .thenReturn(List.of(dataRecord, tombstone))
+                .thenReturn(List.of());
+
+        runner.run();
+
+        runner.assertTransferCount(ConsumeKafka.SUCCESS, 1);
+        runner.assertTransferCount(ConsumeKafka.TOMBSTONE, 1);
+        runner.assertTransferCount(ConsumeKafka.PARSE_FAILURE, 0);
+
+        final MockFlowFile tombstoneFlowFile =
+                runner.getFlowFilesForRelationship(ConsumeKafka.TOMBSTONE).getFirst();
+
+        tombstoneFlowFile.assertContentEquals(new byte[0]);
+        tombstoneFlowFile.assertAttributeEquals(KafkaFlowFileAttribute.KAFKA_TOMBSTONE, "true");
+        tombstoneFlowFile.assertAttributeEquals(KafkaFlowFileAttribute.KAFKA_KEY, "k");
+        tombstoneFlowFile.assertAttributeEquals(KafkaFlowFileAttribute.KAFKA_OFFSET, "4");
+
+        final ArgumentCaptor<PollingSummary> pollingSummaryCaptor = ArgumentCaptor.forClass(PollingSummary.class);
+
+        verify(kafkaConsumerService).commit(pollingSummaryCaptor.capture());
+
+        final Map<TopicPartitionSummary, OffsetSummary> offsets = pollingSummaryCaptor.getValue().getOffsets();
+
+        assertEquals(1, offsets.size());
+        assertEquals(4L, offsets.values().iterator().next().getOffset());
     }
 
     private RecordReaderFactory configureRecordReader() throws InitializationException {

@@ -34,6 +34,8 @@ import org.apache.nifi.serialization.record.MockRecordParser;
 import org.apache.nifi.serialization.record.RecordFieldType;
 import org.apache.nifi.util.MockFlowFile;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.Answers;
 import org.mockito.ArgumentCaptor;
 
@@ -46,6 +48,7 @@ import java.util.Objects;
 import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -147,15 +150,16 @@ class RecordStreamKafkaMessageConverterTest {
     }
 
     @Test
-    void testTombstoneSkippedAndEmptyValueIncrementsParseErrorCounter() throws Exception {
+    void testTombstoneRoutedAndEmptyValueIncrementsParseErrorCounter() throws Exception {
         final RecordReaderFactory readerFactory = mock(RecordReaderFactory.class);
         when(readerFactory.createRecordReader(any(), any(), anyLong(), any()))
                 .thenThrow(new MalformedRecordException("empty value"));
 
-        final FlowFile flowFile = new MockFlowFile(1);
-        when(session.create()).thenReturn(flowFile);
-        when(session.putAllAttributes(any(FlowFile.class), any())).thenReturn(flowFile);
-        when(session.write(any(FlowFile.class), any(OutputStreamCallback.class))).thenReturn(flowFile);
+        final FlowFile tombstoneFlowFile = new MockFlowFile(1);
+        final FlowFile parseFailureFlowFile = new MockFlowFile(2);
+        when(session.create()).thenReturn(tombstoneFlowFile, parseFailureFlowFile);
+        when(session.putAllAttributes(any(FlowFile.class), any())).thenAnswer(invocation -> invocation.getArgument(0));
+        when(session.write(any(FlowFile.class), any(OutputStreamCallback.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         final RecordStreamKafkaMessageConverter converter = new RecordStreamKafkaMessageConverter(
                 readerFactory,
@@ -174,15 +178,67 @@ class RecordStreamKafkaMessageConverterTest {
         final ByteRecord emptyValue = new ByteRecord(FIRST_TOPIC, FIRST_PARTITION, 5L, 1000L, List.of(), null, new byte[0], 1L, false);
         converter.toFlowFiles(session, List.of(tombstone, emptyValue).iterator());
 
-        verify(readerFactory).createRecordReader(any(), any(), anyLong(), any());
-        verify(session).transfer(flowFile, ConsumeKafka.PARSE_FAILURE);
+        final ArgumentCaptor<Map<String, String>> readerAttributesCaptor = ArgumentCaptor.forClass(Map.class);
+
+        verify(readerFactory).createRecordReader(readerAttributesCaptor.capture(), any(), anyLong(), any());
+        assertEquals("5", readerAttributesCaptor.getValue().get(KafkaFlowFileAttribute.KAFKA_OFFSET));
+        verify(session).transfer(tombstoneFlowFile, ConsumeKafka.TOMBSTONE);
+        verify(session).transfer(parseFailureFlowFile, ConsumeKafka.PARSE_FAILURE);
         verify(session, times(2)).adjustCounter(eq("Records Received from " + FIRST_TOPIC), eq(1L), eq(false));
-        verify(session).adjustCounter(eq("Tombstones Skipped for " + FIRST_TOPIC), eq(1L), eq(false));
+        verify(session).adjustCounter(eq("Tombstones Routed for " + FIRST_TOPIC), eq(1L), eq(false));
         verify(session).adjustCounter(eq(KafkaMetricName.RECORDS_PARSED_ERRORS.getMetricName()), eq(1L),
-                eq(Map.of(
-                        KafkaFlowFileAttribute.KAFKA_TOPIC, FIRST_TOPIC,
+                eq(Map.of(KafkaFlowFileAttribute.KAFKA_TOPIC, FIRST_TOPIC,
                         KafkaFlowFileAttribute.KAFKA_PARTITION, Integer.toString(FIRST_PARTITION))),
                 eq(CommitTiming.NOW));
         assertEquals(2L, offsetTracker.getRecordCounts().get(FIRST_TOPIC));
+
+        final ArgumentCaptor<Map<String, String>> attributesCaptor = ArgumentCaptor.forClass(Map.class);
+
+        verify(session).putAllAttributes(eq(tombstoneFlowFile), attributesCaptor.capture());
+
+        final Map<String, String> tombstoneAttributes = attributesCaptor.getValue();
+
+        assertEquals("true", tombstoneAttributes.get(KafkaFlowFileAttribute.KAFKA_TOMBSTONE));
+        assertEquals(FIRST_TOPIC, tombstoneAttributes.get(KafkaFlowFileAttribute.KAFKA_TOPIC));
+        assertEquals(Integer.toString(FIRST_PARTITION), tombstoneAttributes.get(KafkaFlowFileAttribute.KAFKA_PARTITION));
+        assertEquals("4", tombstoneAttributes.get(KafkaFlowFileAttribute.KAFKA_OFFSET));
+    }
+
+    @ParameterizedTest
+    @CsvSource(value = {
+            "UTF8, partner-123",
+            "HEX, 706172746e65722d313233",
+            "DO_NOT_ADD, NULL"
+    }, nullValues = "NULL")
+    void testTombstoneKeyEncoding(final KeyEncoding keyEncoding, final String expectedKey) {
+        final RecordReaderFactory readerFactory = mock(RecordReaderFactory.class);
+
+        final FlowFile flowFile = new MockFlowFile(1);
+        when(session.create()).thenReturn(flowFile);
+        when(session.putAllAttributes(any(FlowFile.class), any())).thenReturn(flowFile);
+
+        final RecordStreamKafkaMessageConverter converter = new RecordStreamKafkaMessageConverter(
+                readerFactory, writerFactory, value -> new String(value, StandardCharsets.UTF_8),
+                Pattern.compile(".*"), keyEncoding, true, offsetTracker, logger, BROKER_URI,
+                new CreateNewFlowFileGrouping(writerFactory, logger, BROKER_URI, true));
+
+        final ByteRecord tombstone = new ByteRecord(FIRST_TOPIC, FIRST_PARTITION, 4L, 1000L,
+        List.of(), "partner-123".getBytes(StandardCharsets.UTF_8), new byte[0], 1L, true);
+
+        converter.toFlowFiles(session, List.of(tombstone).iterator());
+
+        final ArgumentCaptor<Map<String, String>> attributesCaptor = ArgumentCaptor.forClass(Map.class);
+
+        verify(session).putAllAttributes(eq(flowFile), attributesCaptor.capture());
+
+        final Map<String, String> attributes = attributesCaptor.getValue();
+
+        if (expectedKey == null) {
+            assertFalse(attributes.containsKey(KafkaFlowFileAttribute.KAFKA_KEY));
+        } else {
+            assertEquals(expectedKey, attributes.get(KafkaFlowFileAttribute.KAFKA_KEY));
+        }
+
+        verify(session).transfer(flowFile, ConsumeKafka.TOMBSTONE);
     }
 }
