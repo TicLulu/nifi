@@ -87,17 +87,14 @@ public abstract class AbstractRecordStreamKafkaMessageConverter implements Kafka
     public void toFlowFiles(final ProcessSession session, final Iterator<ByteRecord> consumerRecords) {
         while (consumerRecords.hasNext()) {
             final ByteRecord consumerRecord = consumerRecords.next();
+            final Map<String, String> attributes = KafkaUtils.toAttributes(consumerRecord, keyEncoding, headerNamePattern, headerValueConverter, commitOffsets);
             if (consumerRecord.isTombstone()) {
-                session.adjustCounter("Records Received from " + consumerRecord.getTopic(), 1, false);
-                session.adjustCounter("Tombstones Skipped for " + consumerRecord.getTopic(), 1, false);
+                handleTombstone(session, consumerRecord, attributes);
                 offsetTracker.update(consumerRecord);
                 continue;
             }
 
             final byte[] value = consumerRecord.getValue();
-
-            final Map<String, String> attributes = KafkaUtils.toAttributes(
-                    consumerRecord, keyEncoding, headerNamePattern, headerValueConverter, commitOffsets);
 
             final Map<String, String> groupingAttributes = extractHeaders(consumerRecord);
 
@@ -137,6 +134,17 @@ public abstract class AbstractRecordStreamKafkaMessageConverter implements Kafka
                 KafkaFlowFileAttribute.KAFKA_PARTITION, Integer.toString(consumerRecord.getPartition())
         );
         session.adjustCounter(KafkaMetricName.RECORDS_PARSED_ERRORS.getMetricName(), 1, counterAttributes, CommitTiming.NOW);
+    }
+
+    protected void handleTombstone(final ProcessSession session, final ByteRecord consumerRecord, final Map<String, String> attributes) {
+    attributes.put(KafkaFlowFileAttribute.KAFKA_TOMBSTONE, Boolean.TRUE.toString());
+
+    FlowFile ff = session.create();
+    ff = session.putAllAttributes(ff, attributes);
+    session.getProvenanceReporter().receive(ff, brokerUri + "/" + consumerRecord.getTopic());
+    session.transfer(ff, ConsumeKafka.TOMBSTONE);
+    session.adjustCounter("Records Received from " + consumerRecord.getTopic(), 1, false);
+    session.adjustCounter("Tombstones Routed for " + consumerRecord.getTopic(), 1, false);
     }
 
     /**

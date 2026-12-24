@@ -349,6 +349,12 @@ public class ConsumeKafka extends AbstractProcessor implements VerifiableProcess
             .description("If configured to use a Record Reader, a Kafka message that cannot be parsed using the configured Record Reader will be routed to this relationship")
             .build();
 
+    public static final Relationship TOMBSTONE = new Relationship.Builder()
+            .name("tombstone")
+            .description("If configured to use a Record Reader, tombstone messages will be routed to this relationship")
+            .autoTerminateDefault(true)
+            .build();
+
     private static final List<PropertyDescriptor> PROPERTY_DESCRIPTORS = List.of(
             CONNECTION_SERVICE,
             GROUP_ID,
@@ -375,7 +381,7 @@ public class ConsumeKafka extends AbstractProcessor implements VerifiableProcess
     );
 
     private static final Set<Relationship> SUCCESS_RELATIONSHIP = Set.of(SUCCESS);
-    private static final Set<Relationship> SUCCESS_FAILURE_RELATIONSHIPS = Set.of(SUCCESS, PARSE_FAILURE);
+    private static final Set<Relationship> SUCCESS_FAILURE_TOMBSTONE_RELATIONSHIPS = Set.of(SUCCESS, PARSE_FAILURE, TOMBSTONE);
 
     private volatile HeaderValueConverter headerValueConverter;
     private volatile Pattern headerNamePattern;
@@ -411,7 +417,7 @@ public class ConsumeKafka extends AbstractProcessor implements VerifiableProcess
 
     @Override
     public Set<Relationship> getRelationships() {
-        return useReader ? SUCCESS_FAILURE_RELATIONSHIPS : SUCCESS_RELATIONSHIP;
+        return useReader ? SUCCESS_FAILURE_TOMBSTONE_RELATIONSHIPS : SUCCESS_RELATIONSHIP;
     }
 
     @Override
